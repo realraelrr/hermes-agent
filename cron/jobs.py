@@ -411,6 +411,27 @@ def create_job(
     if parsed_schedule["kind"] == "once" and repeat is None:
         repeat = 1
 
+    # BUG FIX: "once" schedule + repeat > 1 is contradictory.
+    # A one-shot schedule has no concept of "next run" after execution —
+    # compute_next_run returns None (because last_run_at is set), which
+    # immediately triggers state: completed regardless of repeat count.
+    #
+    # When the user sets repeat=50 with "once in 5m", they mean
+    # "run 50 times, every 5 minutes". Convert to interval schedule
+    # so advance_next_run and compute_next_run work correctly.
+    # Note: repeat can only be 1 or >1 here (None was handled at line 411).
+    if parsed_schedule["kind"] == "once" and repeat is not None and repeat > 1:
+        run_at_str = parsed_schedule.get("run_at")
+        if run_at_str:
+            run_at_dt = _ensure_aware(datetime.fromisoformat(run_at_str))
+            delta_seconds = (run_at_dt - _hermes_now()).total_seconds()
+            delta_minutes = max(1, int(delta_seconds / 60))
+            parsed_schedule = {
+                "kind": "interval",
+                "minutes": delta_minutes,
+                "display": f"every {delta_minutes}m",
+            }
+
     # Default delivery to origin if available, otherwise local
     if deliver is None:
         deliver = "origin" if origin else "local"
