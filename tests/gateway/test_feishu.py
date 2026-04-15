@@ -1497,6 +1497,64 @@ class TestAdapterBehavior(unittest.TestCase):
         adapter._on_message_event.assert_called_once()
 
     @patch.dict(os.environ, {}, clear=True)
+    def test_webhook_request_routes_card_action_trigger_to_handler(self):
+        from gateway.config import PlatformConfig
+        from gateway.platforms.feishu import FeishuAdapter
+
+        adapter = FeishuAdapter(PlatformConfig())
+        adapter._handle_card_action_event = AsyncMock()
+
+        body = json.dumps({
+            "header": {"event_type": "card.action.trigger"},
+            "event": {
+                "token": "tok_card_1",
+                "context": {
+                    "open_chat_id": "oc_chat",
+                    "open_message_id": "om_card_1",
+                },
+                "operator": {"open_id": "ou_user"},
+                "action": {
+                    "tag": "button",
+                    "value": {
+                        "hermes_card_type": "exec_approval",
+                        "hermes_action": "approve_once",
+                        "approval_id": 42,
+                    },
+                },
+            },
+        }).encode("utf-8")
+        request = SimpleNamespace(
+            remote="127.0.0.1",
+            content_length=None,
+            headers={},
+            read=AsyncMock(return_value=body),
+        )
+
+        async def _exercise():
+            loop = asyncio.get_running_loop()
+            adapter._loop = loop
+
+            def _submit(coro, target_loop):
+                return target_loop.create_task(coro)
+
+            with patch("gateway.platforms.feishu.asyncio.run_coroutine_threadsafe", side_effect=_submit):
+                response = await adapter._handle_webhook_request(request)
+                await asyncio.sleep(0)
+                return response
+
+        response = asyncio.run(_exercise())
+
+        self.assertEqual(response.status, 200)
+        adapter._handle_card_action_event.assert_awaited_once()
+        data = adapter._handle_card_action_event.await_args.args[0]
+        self.assertEqual(data.event.token, "tok_card_1")
+        self.assertEqual(data.event.context.open_chat_id, "oc_chat")
+        self.assertEqual(data.event.context.open_message_id, "om_card_1")
+        self.assertEqual(getattr(data.event.action.value, "hermes_card_type", None), "exec_approval")
+        self.assertEqual(getattr(data.event.action.value, "hermes_action", None), "approve_once")
+        self.assertEqual(getattr(data.event.action.value, "approval_id", None), 42)
+
+    @patch.dict(os.environ, {}, clear=True)
     def test_process_inbound_message_uses_event_sender_identity_only(self):
         from gateway.config import PlatformConfig
         from gateway.platforms.base import MessageType

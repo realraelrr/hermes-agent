@@ -40,6 +40,10 @@ _ensure_feishu_mocks()
 
 from gateway.config import PlatformConfig
 from gateway.platforms.feishu import FeishuAdapter
+from gateway.session import build_session_key
+
+
+APPROVAL_CARD_TYPE = "exec_approval"
 
 
 # ---------------------------------------------------------------------------
@@ -54,17 +58,40 @@ def _make_adapter() -> FeishuAdapter:
     return adapter
 
 
+def _approval_action_value(
+    *,
+    hermes_action: str | None = "approve_once",
+    approval_id: int | None = 1,
+    include_tag: bool = True,
+    **extra: object,
+) -> dict:
+    payload = {}
+    if include_tag:
+        payload["hermes_card_type"] = APPROVAL_CARD_TYPE
+    if hermes_action is not None:
+        payload["hermes_action"] = hermes_action
+    if approval_id is not None:
+        payload["approval_id"] = approval_id
+    payload.update(extra)
+    return payload
+
+
 def _make_card_action_data(
-    action_value: dict,
+    action_value: object,
     chat_id: str = "oc_12345",
     open_id: str = "ou_user1",
     token: str = "tok_abc",
+    open_message_id: str = "om_card_001",
+    context_chat_type: str | None = None,
 ) -> SimpleNamespace:
     """Create a mock Feishu card action callback data object."""
+    context = {"open_chat_id": chat_id, "open_message_id": open_message_id}
+    if context_chat_type is not None:
+        context["chat_type"] = context_chat_type
     return SimpleNamespace(
         event=SimpleNamespace(
             token=token,
-            context=SimpleNamespace(open_chat_id=chat_id),
+            context=SimpleNamespace(**context),
             operator=SimpleNamespace(open_id=open_id),
             action=SimpleNamespace(
                 tag="button",
@@ -72,6 +99,14 @@ def _make_card_action_data(
             ),
         ),
     )
+
+
+def _namespace_from_mapping(value: object) -> object:
+    if isinstance(value, dict):
+        return SimpleNamespace(**{key: _namespace_from_mapping(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return [_namespace_from_mapping(item) for item in value]
+    return value
 
 
 # ===========================================================================
@@ -121,6 +156,9 @@ class TestFeishuExecApproval:
         assert action_names == [
             "approve_once", "approve_session", "approve_always", "deny"
         ]
+        assert {a["value"]["hermes_card_type"] for a in actions} == {APPROVAL_CARD_TYPE}
+        approval_ids = {a["value"]["approval_id"] for a in actions}
+        assert len(approval_ids) == 1
 
     @pytest.mark.asyncio
     async def test_stores_approval_state(self):
@@ -219,7 +257,7 @@ class TestFeishuApprovalCallback:
         }
 
         data = _make_card_action_data(
-            action_value={"hermes_action": "approve_once", "approval_id": 1},
+            action_value=_approval_action_value(hermes_action="approve_once", approval_id=1),
         )
 
         with (
@@ -239,6 +277,83 @@ class TestFeishuApprovalCallback:
         assert 1 not in adapter._approval_state
 
     @pytest.mark.asyncio
+    async def test_resolves_approval_from_webhook_namespaced_payload(self):
+        adapter = _make_adapter()
+        adapter._approval_state[11] = {
+            "session_key": "agent:main:feishu:dm:oc_12345",
+            "message_id": "msg_011",
+            "chat_id": "oc_12345",
+        }
+
+        data = _make_card_action_data(
+            action_value=_namespace_from_mapping(
+                _approval_action_value(hermes_action="approve_once", approval_id=11)
+            ),
+            token="tok_namespaced",
+        )
+
+        with (
+            patch.object(
+                adapter, "_resolve_sender_profile", new_callable=AsyncMock,
+                return_value={"user_id": "ou_user1", "user_name": "Norbert", "user_id_alt": None},
+            ),
+            patch.object(adapter, "_update_approval_card", new_callable=AsyncMock) as mock_update,
+            patch.object(adapter, "_handle_message_with_guards", new_callable=AsyncMock) as mock_handle,
+            patch("tools.approval.resolve_gateway_approval", return_value=1) as mock_resolve,
+        ):
+            await adapter._handle_card_action_event(data)
+
+        mock_resolve.assert_called_once_with("agent:main:feishu:dm:oc_12345", "once")
+        mock_update.assert_called_once_with("msg_011", "Approved once", "Norbert", "once")
+        mock_handle.assert_not_called()
+        assert 11 not in adapter._approval_state
+
+    @pytest.mark.asyncio
+    async def test_untagged_legacy_approval_payload_routes_as_generic_card_action(self):
+        adapter = _make_adapter()
+        adapter._approval_state[12] = {
+            "session_key": "agent:main:feishu:dm:oc_12345",
+            "message_id": "msg_012",
+            "chat_id": "oc_12345",
+        }
+
+        data = _make_card_action_data(
+            action_value=_approval_action_value(
+                hermes_action="approve_once",
+                approval_id=12,
+                include_tag=False,
+            ),
+            token="tok_legacy",
+        )
+
+        with (
+            patch.object(
+                adapter, "_resolve_sender_profile", new_callable=AsyncMock,
+                return_value={"user_id": "ou_user1", "user_name": "Norbert", "user_id_alt": None},
+            ),
+            patch.object(
+                adapter,
+                "get_chat_info",
+                new_callable=AsyncMock,
+                return_value={"name": "Feishu DM", "type": "dm"},
+            ),
+            patch.object(adapter, "_update_approval_card", new_callable=AsyncMock) as mock_update,
+            patch.object(adapter, "_handle_message_with_guards", new_callable=AsyncMock) as mock_handle,
+            patch("tools.approval.resolve_gateway_approval", return_value=1) as mock_resolve,
+        ):
+            await adapter._handle_card_action_event(data)
+
+        mock_resolve.assert_not_called()
+        mock_update.assert_not_called()
+        mock_handle.assert_called_once()
+        event = mock_handle.call_args[0][0]
+        assert event.source.chat_type == "dm"
+        assert "/card button" in event.text
+        assert '"approval_id": 12' in event.text
+        assert '"hermes_action": "approve_once"' in event.text
+        assert 12 in adapter._approval_state
+
+    @pytest.mark.asyncio
     async def test_deny_button(self):
         adapter = _make_adapter()
         adapter._approval_state[2] = {
@@ -248,7 +363,7 @@ class TestFeishuApprovalCallback:
         }
 
         data = _make_card_action_data(
-            action_value={"hermes_action": "deny", "approval_id": 2},
+            action_value=_approval_action_value(hermes_action="deny", approval_id=2),
             token="tok_deny",
         )
 
@@ -275,7 +390,7 @@ class TestFeishuApprovalCallback:
         }
 
         data = _make_card_action_data(
-            action_value={"hermes_action": "approve_session", "approval_id": 3},
+            action_value=_approval_action_value(hermes_action="approve_session", approval_id=3),
             token="tok_ses",
         )
 
@@ -302,7 +417,7 @@ class TestFeishuApprovalCallback:
         }
 
         data = _make_card_action_data(
-            action_value={"hermes_action": "approve_always", "approval_id": 4},
+            action_value=_approval_action_value(hermes_action="approve_always", approval_id=4),
             token="tok_alw",
         )
 
@@ -319,20 +434,63 @@ class TestFeishuApprovalCallback:
         mock_resolve.assert_called_once_with("sess-4", "always")
 
     @pytest.mark.asyncio
-    async def test_already_resolved_drops_silently(self):
+    async def test_stale_approval_state_drops_without_fallback(self):
         adapter = _make_adapter()
-        # No state for approval_id 99 — already resolved
-
         data = _make_card_action_data(
-            action_value={"hermes_action": "approve_once", "approval_id": 99},
+            action_value=_approval_action_value(hermes_action="approve_once", approval_id=99),
             token="tok_gone",
         )
 
-        with patch("tools.approval.resolve_gateway_approval") as mock_resolve:
+        with (
+            patch.object(adapter, "_handle_message_with_guards", new_callable=AsyncMock) as mock_handle,
+            patch.object(adapter, "_update_approval_card", new_callable=AsyncMock) as mock_update,
+            patch("tools.approval.resolve_gateway_approval") as mock_resolve,
+        ):
             await adapter._handle_card_action_event(data)
 
-        # Should NOT resolve — already handled
         mock_resolve.assert_not_called()
+        mock_handle.assert_not_called()
+        mock_update.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_malformed_approval_missing_action_drops_without_fallback(self):
+        adapter = _make_adapter()
+
+        data = _make_card_action_data(
+            action_value=_approval_action_value(hermes_action=None, approval_id=7),
+            token="tok_missing_action",
+        )
+
+        with (
+            patch.object(adapter, "_handle_message_with_guards", new_callable=AsyncMock) as mock_handle,
+            patch.object(adapter, "_update_approval_card", new_callable=AsyncMock) as mock_update,
+            patch("tools.approval.resolve_gateway_approval") as mock_resolve,
+        ):
+            await adapter._handle_card_action_event(data)
+
+        mock_resolve.assert_not_called()
+        mock_handle.assert_not_called()
+        mock_update.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_malformed_approval_missing_id_drops_without_fallback(self):
+        adapter = _make_adapter()
+
+        data = _make_card_action_data(
+            action_value=_approval_action_value(hermes_action="approve_once", approval_id=None),
+            token="tok_missing_id",
+        )
+
+        with (
+            patch.object(adapter, "_handle_message_with_guards", new_callable=AsyncMock) as mock_handle,
+            patch.object(adapter, "_update_approval_card", new_callable=AsyncMock) as mock_update,
+            patch("tools.approval.resolve_gateway_approval") as mock_resolve,
+        ):
+            await adapter._handle_card_action_event(data)
+
+        mock_resolve.assert_not_called()
+        mock_handle.assert_not_called()
+        mock_update.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_non_approval_actions_route_normally(self):
@@ -361,6 +519,146 @@ class TestFeishuApprovalCallback:
         mock_handle.assert_called_once()
         event = mock_handle.call_args[0][0]
         assert "/card button" in event.text
+        assert '"custom_action": "something_else"' in event.text
+
+    @pytest.mark.asyncio
+    async def test_non_approval_actions_with_hermes_action_but_no_approval_id_route_normally(self):
+        adapter = _make_adapter()
+
+        data = _make_card_action_data(
+            action_value={"hermes_action": "custom_only"},
+            token="tok_custom_hermes_action",
+        )
+
+        with (
+            patch.object(
+                adapter, "_resolve_sender_profile", new_callable=AsyncMock,
+                return_value={"user_id": "ou_u", "user_name": "Dave", "user_id_alt": None},
+            ),
+            patch.object(adapter, "get_chat_info", new_callable=AsyncMock, return_value={"name": "Test Chat"}),
+            patch.object(adapter, "_handle_message_with_guards", new_callable=AsyncMock) as mock_handle,
+            patch("tools.approval.resolve_gateway_approval") as mock_resolve,
+        ):
+            await adapter._handle_card_action_event(data)
+
+        mock_resolve.assert_not_called()
+        mock_handle.assert_called_once()
+        event = mock_handle.call_args[0][0]
+        assert "/card button" in event.text
+        assert '"hermes_action": "custom_only"' in event.text
+
+    @pytest.mark.asyncio
+    async def test_non_approval_actions_with_legacy_keys_but_unknown_action_route_normally(self):
+        adapter = _make_adapter()
+
+        data = _make_card_action_data(
+            action_value={"hermes_action": "custom_only", "approval_id": 123},
+            token="tok_custom_legacy_collision",
+        )
+
+        with (
+            patch.object(
+                adapter, "_resolve_sender_profile", new_callable=AsyncMock,
+                return_value={"user_id": "ou_u", "user_name": "Dave", "user_id_alt": None},
+            ),
+            patch.object(adapter, "get_chat_info", new_callable=AsyncMock, return_value={"name": "Test Chat"}),
+            patch.object(adapter, "_handle_message_with_guards", new_callable=AsyncMock) as mock_handle,
+            patch("tools.approval.resolve_gateway_approval") as mock_resolve,
+        ):
+            await adapter._handle_card_action_event(data)
+
+        mock_resolve.assert_not_called()
+        mock_handle.assert_called_once()
+        event = mock_handle.call_args[0][0]
+        assert "/card button" in event.text
+        assert '"approval_id": 123' in event.text
+        assert '"hermes_action": "custom_only"' in event.text
+
+    @pytest.mark.asyncio
+    async def test_non_approval_dm_actions_preserve_dm_session_source(self):
+        adapter = _make_adapter()
+
+        data = _make_card_action_data(
+            action_value={"custom_action": "something_else"},
+            token="tok_dm",
+        )
+
+        with (
+            patch.object(
+                adapter, "_resolve_sender_profile", new_callable=AsyncMock,
+                return_value={"user_id": "ou_u", "user_name": "Dave", "user_id_alt": None},
+            ),
+            patch.object(
+                adapter,
+                "get_chat_info",
+                new_callable=AsyncMock,
+                return_value={"name": "Feishu DM", "type": "dm"},
+            ),
+            patch.object(adapter, "_handle_message_with_guards", new_callable=AsyncMock) as mock_handle,
+        ):
+            await adapter._handle_card_action_event(data)
+
+        mock_handle.assert_called_once()
+        event = mock_handle.call_args[0][0]
+        assert event.source.chat_type == "dm"
+        assert build_session_key(event.source).startswith("agent:main:feishu:dm:oc_12345")
+
+    @pytest.mark.asyncio
+    async def test_non_approval_actions_with_failed_chat_lookup_default_to_group(self):
+        adapter = _make_adapter()
+
+        data = _make_card_action_data(
+            action_value={"custom_action": "something_else"},
+            token="tok_group_fallback",
+        )
+
+        with (
+            patch.object(
+                adapter, "_resolve_sender_profile", new_callable=AsyncMock,
+                return_value={"user_id": "ou_u", "user_name": "Dave", "user_id_alt": None},
+            ),
+            patch.object(
+                adapter,
+                "get_chat_info",
+                new_callable=AsyncMock,
+                return_value={"name": "Unknown Chat", "type": "dm", "lookup_failed": True},
+            ),
+            patch.object(adapter, "_handle_message_with_guards", new_callable=AsyncMock) as mock_handle,
+        ):
+            await adapter._handle_card_action_event(data)
+
+        mock_handle.assert_called_once()
+        event = mock_handle.call_args[0][0]
+        assert event.source.chat_type == "group"
+        assert build_session_key(event.source).startswith("agent:main:feishu:group:oc_12345:ou_u")
+
+    @pytest.mark.asyncio
+    async def test_duplicate_approval_token_resolves_only_once(self):
+        adapter = _make_adapter()
+        adapter._approval_state[8] = {
+            "session_key": "sess-8",
+            "message_id": "msg_008",
+            "chat_id": "oc_12345",
+        }
+
+        data = _make_card_action_data(
+            action_value=_approval_action_value(hermes_action="approve_once", approval_id=8),
+            token="tok_dup",
+        )
+
+        with (
+            patch.object(
+                adapter, "_resolve_sender_profile", new_callable=AsyncMock,
+                return_value={"user_id": "ou_u", "user_name": "Bob", "user_id_alt": None},
+            ),
+            patch.object(adapter, "_update_approval_card", new_callable=AsyncMock) as mock_update,
+            patch("tools.approval.resolve_gateway_approval", return_value=1) as mock_resolve,
+        ):
+            await adapter._handle_card_action_event(data)
+            await adapter._handle_card_action_event(data)
+
+        mock_resolve.assert_called_once_with("sess-8", "once")
+        mock_update.assert_called_once_with("msg_008", "Approved once", "Bob", "once")
 
 
 # ===========================================================================

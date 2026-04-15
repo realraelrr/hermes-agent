@@ -172,6 +172,11 @@ _FEISHU_CARD_ACTION_DEDUP_TTL_SECONDS = 15 * 60    # card action token dedup win
 _FEISHU_BOT_MSG_TRACK_SIZE = 512                   # LRU size for tracking sent message IDs
 _FEISHU_REPLY_FALLBACK_CODES = frozenset({230011, 231003})  # reply target withdrawn/missing → create fallback
 _FEISHU_ACK_EMOJI = "OK"
+_FEISHU_APPROVAL_CARD_KIND = "exec_approval"
+_FEISHU_APPROVAL_CARD_TYPE_KEY = "hermes_card_type"
+_FEISHU_APPROVAL_CARD_LEGACY_TYPE_KEY = "hermes_card_kind"
+_FEISHU_APPROVAL_CARD_VERSION_KEY = "hermes_card_version"
+_FEISHU_APPROVAL_CARD_VERSION = "1"
 
 # QR onboarding constants
 _ONBOARD_ACCOUNTS_URLS = {
@@ -1443,7 +1448,12 @@ class FeishuAdapter(BasePlatformAdapter):
                     "tag": "button",
                     "text": {"tag": "plain_text", "content": label},
                     "type": btn_type,
-                    "value": {"hermes_action": action_name, "approval_id": approval_id},
+                    "value": {
+                        _FEISHU_APPROVAL_CARD_TYPE_KEY: _FEISHU_APPROVAL_CARD_KIND,
+                        _FEISHU_APPROVAL_CARD_VERSION_KEY: _FEISHU_APPROVAL_CARD_VERSION,
+                        "hermes_action": action_name,
+                        "approval_id": approval_id,
+                    },
                 }
 
             card = {
@@ -1709,6 +1719,7 @@ class FeishuAdapter(BasePlatformAdapter):
             "chat_id": chat_id,
             "name": chat_id,
             "type": "dm",
+            "lookup_failed": True,
         }
         if not self._client:
             return fallback
@@ -1733,6 +1744,7 @@ class FeishuAdapter(BasePlatformAdapter):
                 "name": str(getattr(data, "name", None) or chat_id),
                 "type": self._map_chat_type(raw_chat_type),
                 "raw_type": raw_chat_type or None,
+                "lookup_failed": False,
             }
             self._chat_info_cache[chat_id] = info
             return dict(info)
@@ -1931,7 +1943,7 @@ class FeishuAdapter(BasePlatformAdapter):
         return False
 
     async def _handle_card_action_event(self, data: Any) -> None:
-        """Route Feishu interactive card button clicks as synthetic COMMAND events."""
+        """Route Feishu interactive card button clicks to approval or generic card-action flows."""
         event = getattr(data, "event", None)
         token = str(getattr(event, "token", "") or "")
         if token and self._is_card_action_duplicate(token):
@@ -1940,6 +1952,7 @@ class FeishuAdapter(BasePlatformAdapter):
 
         context = getattr(event, "context", None)
         chat_id = str(getattr(context, "open_chat_id", "") or "")
+        open_message_id = str(getattr(context, "open_message_id", "") or "")
         operator = getattr(event, "operator", None)
         open_id = str(getattr(operator, "open_id", "") or "")
         if not chat_id or not open_id:
@@ -1948,15 +1961,59 @@ class FeishuAdapter(BasePlatformAdapter):
 
         action = getattr(event, "action", None)
         action_tag = str(getattr(action, "tag", "") or "button")
-        action_value = getattr(action, "value", {}) or {}
+        raw_action_value = getattr(action, "value", None)
+        action_value, action_value_shape = self._normalize_card_action_value(raw_action_value)
+        action_value_keys = sorted(action_value.keys()) if isinstance(action_value, dict) else []
+        is_approval_payload = self._is_exec_approval_payload(action_value)
 
-        # --- Exec approval button intercept ---
-        hermes_action = action_value.get("hermes_action") if isinstance(action_value, dict) else None
-        if hermes_action:
-            approval_id = action_value.get("approval_id")
-            state = self._approval_state.pop(approval_id, None)
-            if not state:
-                logger.debug("[Feishu] Approval %s already resolved or unknown", approval_id)
+        logger.debug(
+            "[Feishu] Card action received tag=%s token=%s chat_id=%s open_message_id=%s "
+            "payload_shape=%s payload_keys=%s approval_payload=%s",
+            action_tag,
+            token or "missing",
+            chat_id,
+            open_message_id or "missing",
+            action_value_shape,
+            action_value_keys,
+            is_approval_payload,
+        )
+
+        if is_approval_payload:
+            if not isinstance(action_value, dict):
+                logger.warning(
+                    "[Feishu] Dropping malformed approval card action: tag=%s token=%s chat_id=%s "
+                    "reason=payload_not_object payload_shape=%s",
+                    action_tag,
+                    token or "missing",
+                    chat_id,
+                    action_value_shape,
+                )
+                return
+
+            hermes_action = str(action_value.get("hermes_action", "") or "").strip()
+            approval_id_raw = action_value.get("approval_id")
+            if not hermes_action or approval_id_raw in (None, ""):
+                logger.warning(
+                    "[Feishu] Dropping malformed approval card action: tag=%s token=%s chat_id=%s "
+                    "reason=missing_fields payload_keys=%s",
+                    action_tag,
+                    token or "missing",
+                    chat_id,
+                    action_value_keys,
+                )
+                return
+
+            try:
+                approval_id = int(approval_id_raw)
+            except (TypeError, ValueError):
+                logger.warning(
+                    "[Feishu] Dropping malformed approval card action: tag=%s token=%s chat_id=%s "
+                    "reason=invalid_approval_id approval_id=%r",
+                    action_tag,
+                    token or "missing",
+                    chat_id,
+                    approval_id_raw,
+                )
                 return
 
             choice_map = {
@@ -1965,7 +2022,28 @@ class FeishuAdapter(BasePlatformAdapter):
                 "approve_always": "always",
                 "deny": "deny",
             }
-            choice = choice_map.get(hermes_action, "deny")
+            choice = choice_map.get(hermes_action)
+            if not choice:
+                logger.warning(
+                    "[Feishu] Dropping malformed approval card action: tag=%s token=%s chat_id=%s "
+                    "reason=unknown_hermes_action hermes_action=%r",
+                    action_tag,
+                    token or "missing",
+                    chat_id,
+                    hermes_action,
+                )
+                return
+
+            state = self._approval_state.pop(approval_id, None)
+            if not state:
+                logger.info(
+                    "[Feishu] Ignoring stale approval card action: approval_id=%s token=%s chat_id=%s "
+                    "reason=unknown_or_already_resolved",
+                    approval_id,
+                    token or "missing",
+                    chat_id,
+                )
+                return
 
             label_map = {
                 "once": "Approved once",
@@ -1985,11 +2063,15 @@ class FeishuAdapter(BasePlatformAdapter):
                 from tools.approval import resolve_gateway_approval
                 count = resolve_gateway_approval(state["session_key"], choice)
                 logger.info(
-                    "Feishu button resolved %d approval(s) for session %s (choice=%s, user=%s)",
-                    count, state["session_key"], choice, user_name,
+                    "[Feishu] Resolved approval card action: approval_id=%s session=%s choice=%s user=%s count=%d",
+                    approval_id,
+                    state["session_key"],
+                    choice,
+                    user_name,
+                    count,
                 )
             except Exception as exc:
-                logger.error("Failed to resolve gateway approval from Feishu button: %s", exc)
+                logger.error("[Feishu] Failed to resolve approval card action: approval_id=%s error=%s", approval_id, exc)
 
             # Update the card to show the decision
             await self._update_approval_card(state.get("message_id", ""), label, user_name, choice)
@@ -2005,10 +2087,12 @@ class FeishuAdapter(BasePlatformAdapter):
         sender_id = SimpleNamespace(open_id=open_id, user_id=None, union_id=None)
         sender_profile = await self._resolve_sender_profile(sender_id)
         chat_info = await self.get_chat_info(chat_id)
+        event_chat_type = self._resolve_card_action_event_chat_type(context=context, chat_info=chat_info)
+        callback_message_id = open_message_id or token or str(uuid.uuid4())
         source = self.build_source(
             chat_id=chat_id,
             chat_name=chat_info.get("name") or chat_id or "Feishu Chat",
-            chat_type=self._resolve_source_chat_type(chat_info=chat_info, event_chat_type="group"),
+            chat_type=self._resolve_source_chat_type(chat_info=chat_info, event_chat_type=event_chat_type),
             user_id=sender_profile["user_id"],
             user_name=sender_profile["user_name"],
             thread_id=None,
@@ -2019,10 +2103,19 @@ class FeishuAdapter(BasePlatformAdapter):
             message_type=MessageType.COMMAND,
             source=source,
             raw_message=data,
-            message_id=token or str(uuid.uuid4()),
+            message_id=callback_message_id,
             timestamp=datetime.now(),
         )
-        logger.info("[Feishu] Routing card action %r from %s in %s as synthetic command", action_tag, open_id, chat_id)
+        logger.info(
+            "[Feishu] Routing generic card action tag=%s from %s in %s as synthetic command "
+            "(message_id=%s, event_chat_type=%s, payload_shape=%s)",
+            action_tag,
+            open_id,
+            chat_id,
+            callback_message_id,
+            event_chat_type,
+            action_value_shape,
+        )
         await self._handle_message_with_guards(synthetic_event)
 
     # =========================================================================
@@ -2329,6 +2422,64 @@ class FeishuAdapter(BasePlatformAdapter):
         if isinstance(value, list):
             return [FeishuAdapter._namespace_from_mapping(item) for item in value]
         return value
+
+    @staticmethod
+    def _plain_json_value(value: Any) -> Any:
+        if isinstance(value, SimpleNamespace):
+            return {key: FeishuAdapter._plain_json_value(item) for key, item in vars(value).items()}
+        if isinstance(value, dict):
+            return {key: FeishuAdapter._plain_json_value(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [FeishuAdapter._plain_json_value(item) for item in value]
+        return value
+
+    @staticmethod
+    def _normalize_card_action_value(action_value: Any) -> tuple[Optional[Dict[str, Any]], str]:
+        if action_value is None:
+            return {}, "none"
+        if isinstance(action_value, (dict, SimpleNamespace)):
+            plain_value = FeishuAdapter._plain_json_value(action_value)
+            if isinstance(plain_value, dict):
+                return plain_value, type(action_value).__name__
+            return None, type(action_value).__name__
+        if isinstance(action_value, str):
+            trimmed = action_value.strip()
+            if not trimmed:
+                return {}, "empty-string"
+            try:
+                parsed = json.loads(trimmed)
+            except json.JSONDecodeError:
+                return None, "string"
+            if isinstance(parsed, dict):
+                return FeishuAdapter._plain_json_value(parsed), "json-string"
+            return None, f"json-{type(parsed).__name__}"
+        return None, type(action_value).__name__
+
+    @staticmethod
+    def _is_exec_approval_payload(action_value: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(action_value, dict):
+            return False
+
+        card_kind = str(
+            action_value.get(_FEISHU_APPROVAL_CARD_TYPE_KEY, "")
+            or action_value.get(_FEISHU_APPROVAL_CARD_LEGACY_TYPE_KEY, "")
+            or ""
+        ).strip().lower()
+        return bool(card_kind) and card_kind == _FEISHU_APPROVAL_CARD_KIND
+
+    @staticmethod
+    def _resolve_card_action_event_chat_type(*, context: Any, chat_info: Dict[str, Any]) -> str:
+        context_chat_type = str(getattr(context, "chat_type", "") or "").strip().lower()
+        if context_chat_type:
+            return context_chat_type
+        if bool(chat_info.get("lookup_failed")):
+            return "group"
+        resolved = str(chat_info.get("type") or "").strip().lower()
+        if resolved == "dm":
+            return "p2p"
+        if resolved in {"group", "forum"}:
+            return "group"
+        return "group"
 
     async def _handle_webhook_request(self, request: Any) -> Any:
         remote_ip = (getattr(request, "remote", None) or "unknown")

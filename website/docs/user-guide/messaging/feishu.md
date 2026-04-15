@@ -217,15 +217,21 @@ If none of these are set, the adapter will attempt to auto-discover the bot name
 
 ## Interactive Card Actions
 
-When users click buttons or interact with interactive cards sent by the bot, the adapter routes these as synthetic `/card` command events:
+When users click buttons or interact with interactive cards sent by the bot, the adapter supports two paths:
 
-- Button clicks become: `/card button {"key": "value", ...}`
-- The action's `value` payload from the card definition is included as JSON.
-- Card actions are deduplicated with a 15-minute window to prevent double processing.
+1. **Generic interactive cards** are routed as synthetic `/card` command events:
+   - Button clicks become: `/card button {"key": "value", ...}`
+   - The action's `value` payload from the card definition is included as JSON.
+   - These events continue to flow through the normal command processing pipeline as `MessageType.COMMAND`.
+2. **Command approval cards** are intercepted before the generic `/card` fallback:
+   - Hermes tags its own approval cards so the callback can be recognized reliably.
+   - Approval clicks resolve the pending dangerous-command prompt directly and update the original card.
+   - Approval callbacks do **not** become synthetic `/card` commands, so they stay bound to the original approval/session context.
+   - Malformed or stale approval callbacks are dropped and logged instead of being injected as a new user turn.
 
-Card action events are dispatched with `MessageType.COMMAND`, so they flow through the normal command processing pipeline.
+All card action events are deduplicated with a 15-minute window to prevent double processing.
 
-This is also how **command approval** works — when the agent needs to run a dangerous command, it sends an interactive card with Allow Once / Session / Always / Deny buttons. The user clicks a button, and the card action callback delivers the approval decision back to the agent.
+When the agent needs to run a dangerous command, it sends an interactive card with Allow Once / Session / Always / Deny buttons. The user clicks a button, and the card action callback resolves the pending approval directly instead of entering the normal `/card` flow.
 
 ### Required Feishu App Configuration
 
